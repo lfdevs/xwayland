@@ -1,0 +1,807 @@
+From: lfdevs <lfdevs@lfdevs.com>
+Date: Mon, 28 Dec 2026 03:24:56 +0800
+Subject: xwayland: make the surfaceless glamor backend device independent
+
+Reuse the existing surfaceless EGL and dma-buf path on Mali kbase, where the server cannot open a GBM render node. Allow the session to select the backend and name the device opened for DRI3.
+
+Keep the KGSL switches and default device path so existing sessions continue to select the same backend.
+---
+ hw/xwayland/xwayland-glamor-gbm.c | 312 ++++++++++++++++++++------------------
+ hw/xwayland/xwayland-glamor-gbm.h |   6 +-
+ hw/xwayland/xwayland-present.c    |  16 +-
+ hw/xwayland/xwayland-screen.c     |   4 +-
+ hw/xwayland/xwayland-window.c     |   4 +-
+ 5 files changed, 178 insertions(+), 164 deletions(-)
+
+diff --git a/hw/xwayland/xwayland-glamor-gbm.c b/hw/xwayland/xwayland-glamor-gbm.c
+index bf0bb19..d866f97 100644
+--- a/hw/xwayland/xwayland-glamor-gbm.c
++++ b/hw/xwayland/xwayland-glamor-gbm.c
+@@ -93,7 +93,7 @@ typedef EGLBoolean (*xwl_egl_export_dmabuf_image_mesa_proc)
+ 
+ enum xwl_glamor_backend {
+     XWL_GLAMOR_BACKEND_GBM,
+-    XWL_GLAMOR_BACKEND_KGSL_SURFACELESS,
++    XWL_GLAMOR_BACKEND_SURFACELESS,
+ };
+ 
+ struct xwl_gbm_private {
+@@ -127,13 +127,13 @@ struct xwl_pixmap {
+     uint64_t timeline_point;
+     int efd;
+     struct xwl_window_buffer *xwl_window_buffer;
+-    Bool kgsl_dri3_import;
+-    CARD8 kgsl_num_fds;
+-    int kgsl_fds[4];
+-    uint32_t kgsl_format;
+-    CARD32 kgsl_strides[4];
+-    CARD32 kgsl_offsets[4];
+-    uint64_t kgsl_modifier;
++    Bool surfaceless_dri3_import;
++    CARD8 surfaceless_num_fds;
++    int surfaceless_fds[4];
++    uint32_t surfaceless_format;
++    CARD32 surfaceless_strides[4];
++    CARD32 surfaceless_offsets[4];
++    uint64_t surfaceless_modifier;
+ #endif /* DRI3 */
+ };
+ 
+@@ -156,21 +156,31 @@ xwl_glamor_env_is_enabled(const char *name)
+ }
+ 
+ Bool
+-xwl_glamor_is_kgsl_surfaceless(struct xwl_screen *xwl_screen)
++xwl_glamor_is_surfaceless(struct xwl_screen *xwl_screen)
+ {
+     struct xwl_gbm_private *xwl_gbm = xwl_gbm_get(xwl_screen);
+ 
+     return xwl_gbm &&
+-        xwl_gbm->backend == XWL_GLAMOR_BACKEND_KGSL_SURFACELESS;
++        xwl_gbm->backend == XWL_GLAMOR_BACKEND_SURFACELESS;
++}
++
++static const char *
++xwl_glamor_surfaceless_device(void)
++{
++    const char *device = getenv("XWAYLAND_SURFACELESS_DEVICE");
++
++    if (device && *device)
++        return device;
++    return "/dev/kgsl-3d0";
+ }
+ 
+ void
+-xwl_glamor_kgsl_refresh_wl_buffer(PixmapPtr pixmap)
++xwl_glamor_surfaceless_refresh_wl_buffer(PixmapPtr pixmap)
+ {
+     struct xwl_screen *xwl_screen = xwl_screen_get(pixmap->drawable.pScreen);
+     struct xwl_pixmap *xwl_pixmap = xwl_pixmap_get(pixmap);
+ 
+-    if (!xwl_glamor_is_kgsl_surfaceless(xwl_screen) ||
++    if (!xwl_glamor_is_surfaceless(xwl_screen) ||
+         !xwl_pixmap || !xwl_pixmap->buffer)
+         return;
+ 
+@@ -408,9 +418,9 @@ xwl_glamor_pixmap_needs_wl_buffer(struct xwl_screen *xwl_screen,
+ }
+ 
+ static PixmapPtr
+-xwl_glamor_kgsl_create_pixmap(struct xwl_screen *xwl_screen,
+-                              int width, int height, int depth,
+-                              unsigned int hint)
++xwl_glamor_surfaceless_create_pixmap(struct xwl_screen *xwl_screen,
++                                     int width, int height, int depth,
++                                     unsigned int hint)
+ {
+     PixmapPtr pixmap;
+     struct xwl_pixmap *xwl_pixmap;
+@@ -454,33 +464,33 @@ xwl_glamor_kgsl_create_pixmap(struct xwl_screen *xwl_screen,
+ 
+ #ifdef DRI3
+ static void
+-xwl_glamor_kgsl_close_import_fds(struct xwl_pixmap *xwl_pixmap)
++xwl_glamor_surfaceless_close_import_fds(struct xwl_pixmap *xwl_pixmap)
+ {
+     int plane;
+ 
+-    if (!xwl_pixmap->kgsl_dri3_import)
++    if (!xwl_pixmap->surfaceless_dri3_import)
+         return;
+ 
+-    for (plane = 0; plane < xwl_pixmap->kgsl_num_fds; plane++) {
+-        if (xwl_pixmap->kgsl_fds[plane] >= 0) {
+-            close(xwl_pixmap->kgsl_fds[plane]);
+-            xwl_pixmap->kgsl_fds[plane] = -1;
++    for (plane = 0; plane < xwl_pixmap->surfaceless_num_fds; plane++) {
++        if (xwl_pixmap->surfaceless_fds[plane] >= 0) {
++            close(xwl_pixmap->surfaceless_fds[plane]);
++            xwl_pixmap->surfaceless_fds[plane] = -1;
+         }
+     }
+ 
+-    xwl_pixmap->kgsl_dri3_import = FALSE;
+-    xwl_pixmap->kgsl_num_fds = 0;
++    xwl_pixmap->surfaceless_dri3_import = FALSE;
++    xwl_pixmap->surfaceless_num_fds = 0;
+ }
+ #endif /* DRI3 */
+ 
+ static EGLImage
+-xwl_glamor_kgsl_create_dma_buf_image(struct xwl_screen *xwl_screen,
+-                                     CARD8 num_fds, const int *fds,
+-                                     CARD16 width, CARD16 height,
+-                                     uint32_t format,
+-                                     const CARD32 *strides,
+-                                     const CARD32 *offsets,
+-                                     uint64_t modifier)
++xwl_glamor_surfaceless_create_dma_buf_image(struct xwl_screen *xwl_screen,
++                                            CARD8 num_fds, const int *fds,
++                                            CARD16 width, CARD16 height,
++                                            uint32_t format,
++                                            const CARD32 *strides,
++                                            const CARD32 *offsets,
++                                            uint64_t modifier)
+ {
+     EGLint img_attrs[64] = {0};
+     int attr_num = 0;
+@@ -561,7 +571,7 @@ xwl_glamor_kgsl_create_dma_buf_image(struct xwl_screen *xwl_screen,
+ }
+ 
+ static Bool
+-xwl_glamor_kgsl_bind_image_to_texture(EGLImage image, unsigned int *texture)
++xwl_glamor_surfaceless_bind_image_to_texture(EGLImage image, unsigned int *texture)
+ {
+     GLenum gl_error;
+ 
+@@ -574,7 +584,7 @@ xwl_glamor_kgsl_bind_image_to_texture(EGLImage image, unsigned int *texture)
+     glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, image);
+     gl_error = glGetError();
+     if (gl_error != GL_NO_ERROR) {
+-        ErrorF("Xwayland glamor: failed to bind KGSL DRI3 EGLImage "
++        ErrorF("Xwayland glamor: failed to bind surfaceless DRI3 EGLImage "
+                "(gl_error=0x%x)\n", gl_error);
+         glBindTexture(GL_TEXTURE_2D, 0);
+         if (*texture) {
+@@ -589,12 +599,12 @@ xwl_glamor_kgsl_bind_image_to_texture(EGLImage image, unsigned int *texture)
+ }
+ 
+ static PixmapPtr
+-xwl_glamor_kgsl_create_pixmap_from_fds(ScreenPtr screen, CARD8 num_fds,
+-                                       const int *fds, CARD16 width,
+-                                       CARD16 height,
+-                                       const CARD32 *strides,
+-                                       const CARD32 *offsets,
+-                                       CARD8 depth, uint64_t modifier)
++xwl_glamor_surfaceless_create_pixmap_from_fds(ScreenPtr screen, CARD8 num_fds,
++                                              const int *fds, CARD16 width,
++                                              CARD16 height,
++                                              const CARD32 *strides,
++                                              const CARD32 *offsets,
++                                              CARD8 depth, uint64_t modifier)
+ {
+     struct xwl_screen *xwl_screen = xwl_screen_get(screen);
+     struct xwl_gbm_private *xwl_gbm = xwl_gbm_get(xwl_screen);
+@@ -615,18 +625,18 @@ xwl_glamor_kgsl_create_pixmap_from_fds(ScreenPtr screen, CARD8 num_fds,
+ 
+ #ifdef DRI3
+     xwl_pixmap->efd = -1;
+-    xwl_pixmap->kgsl_dri3_import = TRUE;
+-    xwl_pixmap->kgsl_num_fds = num_fds;
+-    xwl_pixmap->kgsl_format = format;
+-    xwl_pixmap->kgsl_modifier = modifier;
++    xwl_pixmap->surfaceless_dri3_import = TRUE;
++    xwl_pixmap->surfaceless_num_fds = num_fds;
++    xwl_pixmap->surfaceless_format = format;
++    xwl_pixmap->surfaceless_modifier = modifier;
+     for (plane = 0; plane < 4; plane++)
+-        xwl_pixmap->kgsl_fds[plane] = -1;
++        xwl_pixmap->surfaceless_fds[plane] = -1;
+     for (plane = 0; plane < num_fds; plane++) {
+-        xwl_pixmap->kgsl_fds[plane] = dup(fds[plane]);
+-        if (xwl_pixmap->kgsl_fds[plane] < 0)
++        xwl_pixmap->surfaceless_fds[plane] = dup(fds[plane]);
++        if (xwl_pixmap->surfaceless_fds[plane] < 0)
+             goto error;
+-        xwl_pixmap->kgsl_strides[plane] = strides[plane];
+-        xwl_pixmap->kgsl_offsets[plane] = offsets[plane];
++        xwl_pixmap->surfaceless_strides[plane] = strides[plane];
++        xwl_pixmap->surfaceless_offsets[plane] = offsets[plane];
+     }
+ #endif /* DRI3 */
+ 
+@@ -636,27 +646,27 @@ xwl_glamor_kgsl_create_pixmap_from_fds(ScreenPtr screen, CARD8 num_fds,
+         goto error;
+ 
+     xwl_glamor_egl_make_current(xwl_screen);
+-    xwl_pixmap->image = xwl_glamor_kgsl_create_dma_buf_image(xwl_screen,
+-                                                             num_fds, fds,
+-                                                             width, height,
+-                                                             format,
+-                                                             strides, offsets,
+-                                                             modifier);
++    xwl_pixmap->image = xwl_glamor_surfaceless_create_dma_buf_image(xwl_screen,
++                                                                    num_fds, fds,
++                                                                    width, height,
++                                                                    format,
++                                                                    strides, offsets,
++                                                                    modifier);
+     if (xwl_pixmap->image == EGL_NO_IMAGE_KHR) {
+         egl_error = eglGetError();
+-        ErrorF("Xwayland glamor: failed to import KGSL DRI3 dma-buf "
++        ErrorF("Xwayland glamor: failed to import surfaceless DRI3 dma-buf "
+                "(format=0x%" PRIx32 ", modifier=0x%" PRIx64
+                ", planes=%d, egl_error=0x%x)\n",
+                format, modifier, num_fds, egl_error);
+         goto error;
+     }
+ 
+-    if (!xwl_glamor_kgsl_bind_image_to_texture(xwl_pixmap->image,
++    if (!xwl_glamor_surfaceless_bind_image_to_texture(xwl_pixmap->image,
+                                                &xwl_pixmap->texture))
+         goto error;
+ 
+     if (!glamor_set_pixmap_texture(pixmap, xwl_pixmap->texture)) {
+-        ErrorF("Xwayland glamor: failed to attach KGSL DRI3 texture to pixmap\n");
++        ErrorF("Xwayland glamor: failed to attach surfaceless DRI3 texture to pixmap\n");
+         goto error;
+     }
+ 
+@@ -668,7 +678,7 @@ xwl_glamor_kgsl_create_pixmap_from_fds(ScreenPtr screen, CARD8 num_fds,
+ 
+ error:
+ #ifdef DRI3
+-    xwl_glamor_kgsl_close_import_fds(xwl_pixmap);
++    xwl_glamor_surfaceless_close_import_fds(xwl_pixmap);
+ #endif /* DRI3 */
+     if (xwl_pixmap->image != EGL_NO_IMAGE_KHR)
+         eglDestroyImageKHR(xwl_screen->egl_display, xwl_pixmap->image);
+@@ -681,7 +691,7 @@ error:
+ }
+ 
+ Bool
+-xwl_glamor_kgsl_refresh_dri3_pixmap(PixmapPtr pixmap)
++xwl_glamor_surfaceless_refresh_dri3_pixmap(PixmapPtr pixmap)
+ {
+ #ifdef DRI3
+     struct xwl_screen *xwl_screen = xwl_screen_get(pixmap->drawable.pScreen);
+@@ -690,35 +700,35 @@ xwl_glamor_kgsl_refresh_dri3_pixmap(PixmapPtr pixmap)
+     unsigned int texture;
+     EGLint egl_error;
+ 
+-    if (!xwl_glamor_is_kgsl_surfaceless(xwl_screen) ||
+-        !xwl_pixmap || !xwl_pixmap->kgsl_dri3_import)
++    if (!xwl_glamor_is_surfaceless(xwl_screen) ||
++        !xwl_pixmap || !xwl_pixmap->surfaceless_dri3_import)
+         return TRUE;
+ 
+     xwl_glamor_egl_make_current(xwl_screen);
+-    image = xwl_glamor_kgsl_create_dma_buf_image(xwl_screen,
+-                                                 xwl_pixmap->kgsl_num_fds,
+-                                                 xwl_pixmap->kgsl_fds,
+-                                                 pixmap->drawable.width,
+-                                                 pixmap->drawable.height,
+-                                                 xwl_pixmap->kgsl_format,
+-                                                 xwl_pixmap->kgsl_strides,
+-                                                 xwl_pixmap->kgsl_offsets,
+-                                                 xwl_pixmap->kgsl_modifier);
++    image = xwl_glamor_surfaceless_create_dma_buf_image(xwl_screen,
++                                                        xwl_pixmap->surfaceless_num_fds,
++                                                        xwl_pixmap->surfaceless_fds,
++                                                        pixmap->drawable.width,
++                                                        pixmap->drawable.height,
++                                                        xwl_pixmap->surfaceless_format,
++                                                        xwl_pixmap->surfaceless_strides,
++                                                        xwl_pixmap->surfaceless_offsets,
++                                                        xwl_pixmap->surfaceless_modifier);
+     if (image == EGL_NO_IMAGE_KHR) {
+         egl_error = eglGetError();
+-        ErrorF("Xwayland glamor: failed to refresh KGSL DRI3 dma-buf "
++        ErrorF("Xwayland glamor: failed to refresh surfaceless DRI3 dma-buf "
+                "(pixmap=0x%x, planes=%d, egl_error=0x%x)\n",
+-               pixmap->drawable.id, xwl_pixmap->kgsl_num_fds, egl_error);
++               pixmap->drawable.id, xwl_pixmap->surfaceless_num_fds, egl_error);
+         return FALSE;
+     }
+ 
+-    if (!xwl_glamor_kgsl_bind_image_to_texture(image, &texture)) {
++    if (!xwl_glamor_surfaceless_bind_image_to_texture(image, &texture)) {
+         eglDestroyImageKHR(xwl_screen->egl_display, image);
+         return FALSE;
+     }
+ 
+     if (!glamor_set_pixmap_texture(pixmap, texture)) {
+-        ErrorF("Xwayland glamor: failed to refresh KGSL DRI3 pixmap texture\n");
++        ErrorF("Xwayland glamor: failed to refresh surfaceless DRI3 pixmap texture\n");
+         glDeleteTextures(1, &texture);
+         eglDestroyImageKHR(xwl_screen->egl_display, image);
+         return FALSE;
+@@ -736,7 +746,7 @@ xwl_glamor_kgsl_refresh_dri3_pixmap(PixmapPtr pixmap)
+ }
+ 
+ static Bool
+-xwl_glamor_kgsl_ensure_pixmap_private(PixmapPtr pixmap)
++xwl_glamor_surfaceless_ensure_pixmap_private(PixmapPtr pixmap)
+ {
+     struct xwl_screen *xwl_screen = xwl_screen_get(pixmap->drawable.pScreen);
+     struct xwl_pixmap *xwl_pixmap = xwl_pixmap_get(pixmap);
+@@ -745,7 +755,7 @@ xwl_glamor_kgsl_ensure_pixmap_private(PixmapPtr pixmap)
+     if (xwl_pixmap)
+         return TRUE;
+ 
+-    if (!xwl_glamor_is_kgsl_surfaceless(xwl_screen))
++    if (!xwl_glamor_is_surfaceless(xwl_screen))
+         return FALSE;
+ 
+     xwl_glamor_egl_make_current(xwl_screen);
+@@ -781,9 +791,9 @@ xwl_glamor_gbm_create_pixmap_internal(struct xwl_screen *xwl_screen,
+     uint32_t num_modifiers = 0;
+     uint64_t *modifiers = NULL;
+ 
+-    if (xwl_glamor_is_kgsl_surfaceless(xwl_screen))
+-        return xwl_glamor_kgsl_create_pixmap(xwl_screen, width, height,
+-                                             depth, hint);
++    if (xwl_glamor_is_surfaceless(xwl_screen))
++        return xwl_glamor_surfaceless_create_pixmap(xwl_screen, width, height,
++                                                    depth, hint);
+ 
+     if (xwl_glamor_pixmap_needs_wl_buffer(xwl_screen, width, height, depth,
+                                           hint)) {
+@@ -910,7 +920,7 @@ xwl_glamor_gbm_destroy_pixmap(PixmapPtr pixmap)
+            gbm_bo_destroy(xwl_pixmap->bo);
+         xwl_glamor_gbm_dispose_syncpts(pixmap);
+ #ifdef DRI3
+-        xwl_glamor_kgsl_close_import_fds(xwl_pixmap);
++        xwl_glamor_surfaceless_close_import_fds(xwl_pixmap);
+ #endif /* DRI3 */
+         free(xwl_pixmap);
+     }
+@@ -993,14 +1003,14 @@ init_buffer_params_fallback(struct xwl_pixmap *xwl_pixmap,
+ }
+ 
+ static Bool
+-init_buffer_params_kgsl_surfaceless(struct xwl_screen *xwl_screen,
+-                                    PixmapPtr          pixmap,
+-                                    uint32_t          *format,
+-                                    uint64_t          *modifier,
+-                                    int               *num_planes,
+-                                    int               *prime_fds,
+-                                    uint32_t          *strides,
+-                                    uint32_t          *offsets)
++init_buffer_params_surfaceless(struct xwl_screen *xwl_screen,
++                               PixmapPtr          pixmap,
++                               uint32_t          *format,
++                               uint64_t          *modifier,
++                               int               *num_planes,
++                               int               *prime_fds,
++                               uint32_t          *strides,
++                               uint32_t          *offsets)
+ {
+     struct xwl_gbm_private *xwl_gbm = xwl_gbm_get(xwl_screen);
+     struct xwl_pixmap *xwl_pixmap = xwl_pixmap_get(pixmap);
+@@ -1035,7 +1045,7 @@ init_buffer_params_kgsl_surfaceless(struct xwl_screen *xwl_screen,
+                               (EGLClientBuffer)(uintptr_t)xwl_pixmap->texture,
+                               image_attrs);
+         if (xwl_pixmap->image == EGL_NO_IMAGE_KHR) {
+-            ErrorF("Xwayland glamor: failed to create KGSL EGLImage\n");
++            ErrorF("Xwayland glamor: failed to create surfaceless EGLImage\n");
+             return FALSE;
+         }
+     }
+@@ -1046,12 +1056,12 @@ init_buffer_params_kgsl_surfaceless(struct xwl_screen *xwl_screen,
+                                             xwl_pixmap->image,
+                                             &fourcc, num_planes,
+                                             modifiers)) {
+-        ErrorF("Xwayland glamor: failed to query KGSL dma-buf export\n");
++        ErrorF("Xwayland glamor: failed to query surfaceless dma-buf export\n");
+         return FALSE;
+     }
+ 
+     if (*num_planes <= 0 || *num_planes > 4) {
+-        ErrorF("Xwayland glamor: unsupported KGSL dma-buf plane count %d\n",
++        ErrorF("Xwayland glamor: unsupported surfaceless dma-buf plane count %d\n",
+                *num_planes);
+         return FALSE;
+     }
+@@ -1059,14 +1069,14 @@ init_buffer_params_kgsl_surfaceless(struct xwl_screen *xwl_screen,
+     *modifier = modifiers[0];
+     for (i = 0; i < *num_planes; i++) {
+         if (modifiers[i] != *modifier) {
+-            ErrorF("Xwayland glamor: per-plane KGSL modifiers differ\n");
++            ErrorF("Xwayland glamor: per-plane surfaceless modifiers differ\n");
+             return FALSE;
+         }
+     }
+ 
+     if (*modifier != DRM_FORMAT_MOD_LINEAR &&
+         *modifier != DRM_FORMAT_MOD_INVALID) {
+-        ErrorF("Xwayland glamor: KGSL exported unsupported modifier 0x%" PRIx64 "\n",
++        ErrorF("Xwayland glamor: surfaceless exported unsupported modifier 0x%" PRIx64 "\n",
+                *modifier);
+         return FALSE;
+     }
+@@ -1084,7 +1094,7 @@ init_buffer_params_kgsl_surfaceless(struct xwl_screen *xwl_screen,
+                 prime_fds[i] = -1;
+             }
+         }
+-        ErrorF("Xwayland glamor: failed to export KGSL dma-buf\n");
++        ErrorF("Xwayland glamor: failed to export surfaceless dma-buf\n");
+         return FALSE;
+     }
+ 
+@@ -1117,16 +1127,16 @@ xwl_glamor_pixmap_get_wl_buffer(PixmapPtr pixmap)
+     uint32_t offsets[4];
+     uint64_t modifier;
+     int i;
+-    static Bool logged_kgsl_dmabuf_buffer;
+-    static Bool logged_kgsl_linear_unadvertised;
++    static Bool logged_surfaceless_dmabuf_buffer;
++    static Bool logged_surfaceless_linear_unadvertised;
+ 
+     if (xwl_pixmap == NULL &&
+-        !xwl_glamor_kgsl_ensure_pixmap_private(pixmap))
++        !xwl_glamor_surfaceless_ensure_pixmap_private(pixmap))
+        return NULL;
+     xwl_pixmap = xwl_pixmap_get(pixmap);
+ 
+     if (xwl_pixmap->buffer) {
+-        if (xwl_glamor_is_kgsl_surfaceless(xwl_screen)) {
++        if (xwl_glamor_is_surfaceless(xwl_screen)) {
+             xwl_glamor_egl_make_current(xwl_screen);
+             glFinish();
+         }
+@@ -1134,17 +1144,17 @@ xwl_glamor_pixmap_get_wl_buffer(PixmapPtr pixmap)
+         return xwl_pixmap->buffer;
+     }
+ 
+-    if (!xwl_pixmap->bo && !xwl_glamor_is_kgsl_surfaceless(xwl_screen))
++    if (!xwl_pixmap->bo && !xwl_glamor_is_surfaceless(xwl_screen))
+        return NULL;
+ 
+-    if (xwl_glamor_is_kgsl_surfaceless(xwl_screen)) {
+-        if (!init_buffer_params_kgsl_surfaceless(xwl_screen, pixmap,
+-                                                 &format,
+-                                                 &modifier,
+-                                                 &num_planes,
+-                                                 prime_fds,
+-                                                 strides,
+-                                                 offsets))
++    if (xwl_glamor_is_surfaceless(xwl_screen)) {
++        if (!init_buffer_params_surfaceless(xwl_screen, pixmap,
++                                            &format,
++                                            &modifier,
++                                            &num_planes,
++                                            prime_fds,
++                                            strides,
++                                            offsets))
+             return NULL;
+     } else {
+         format = wl_drm_format_for_depth(pixmap->drawable.depth);
+@@ -1181,17 +1191,17 @@ xwl_glamor_pixmap_get_wl_buffer(PixmapPtr pixmap)
+      * path directly instead of rejecting it. */
+     if (xwl_screen->dmabuf &&
+         (modifier == DRM_FORMAT_MOD_INVALID ||
+-         (xwl_glamor_is_kgsl_surfaceless(xwl_screen) &&
++         (xwl_glamor_is_surfaceless(xwl_screen) &&
+           modifier == DRM_FORMAT_MOD_LINEAR) ||
+          xwl_glamor_is_modifier_supported(xwl_screen, format, modifier))) {
+         struct zwp_linux_buffer_params_v1 *params;
+ 
+-        if (xwl_glamor_is_kgsl_surfaceless(xwl_screen) &&
++        if (xwl_glamor_is_surfaceless(xwl_screen) &&
+             modifier == DRM_FORMAT_MOD_LINEAR &&
+             !xwl_glamor_is_modifier_supported(xwl_screen, format, modifier) &&
+-            !logged_kgsl_linear_unadvertised) {
+-            ErrorF("linux-dmabuf: submitting KGSL LINEAR dmabuf without advertised modifier\n");
+-            logged_kgsl_linear_unadvertised = TRUE;
++            !logged_surfaceless_linear_unadvertised) {
++            ErrorF("linux-dmabuf: submitting surfaceless LINEAR dmabuf without advertised modifier\n");
++            logged_surfaceless_linear_unadvertised = TRUE;
+         }
+ 
+         params = zwp_linux_dmabuf_v1_create_params(xwl_screen->dmabuf);
+@@ -1222,14 +1232,14 @@ xwl_glamor_pixmap_get_wl_buffer(PixmapPtr pixmap)
+     if (xwl_pixmap->buffer) {
+         wl_buffer_add_listener(xwl_pixmap->buffer,
+                                &xwl_glamor_gbm_buffer_listener, pixmap);
+-        if (xwl_glamor_is_kgsl_surfaceless(xwl_screen) &&
+-            !logged_kgsl_dmabuf_buffer) {
+-            ErrorF("linux-dmabuf: created wl_buffer from KGSL dmabuf\n");
+-            logged_kgsl_dmabuf_buffer = TRUE;
++        if (xwl_glamor_is_surfaceless(xwl_screen) &&
++            !logged_surfaceless_dmabuf_buffer) {
++            ErrorF("linux-dmabuf: created wl_buffer from surfaceless dmabuf\n");
++            logged_surfaceless_dmabuf_buffer = TRUE;
+         }
+     }
+-    else if (xwl_glamor_is_kgsl_surfaceless(xwl_screen)) {
+-        ErrorF("linux-dmabuf: failed to create wl_buffer from KGSL dmabuf "
++    else if (xwl_glamor_is_surfaceless(xwl_screen)) {
++        ErrorF("linux-dmabuf: failed to create wl_buffer from surfaceless dmabuf "
+                "(format=0x%" PRIx32 ", modifier=0x%" PRIx64 ")\n",
+                format, modifier);
+     }
+@@ -1332,8 +1342,8 @@ xwl_dri3_open_client(ClientPtr client,
+     drm_magic_t magic;
+     int fd;
+ 
+-    if (xwl_glamor_is_kgsl_surfaceless(xwl_screen)) {
+-        fd = open("/dev/kgsl-3d0", O_RDWR | O_CLOEXEC);
++    if (xwl_glamor_is_surfaceless(xwl_screen)) {
++        fd = open(xwl_glamor_surfaceless_device(), O_RDWR | O_CLOEXEC);
+         if (fd < 0)
+             return BadAlloc;
+ 
+@@ -1402,15 +1412,15 @@ glamor_pixmap_from_fds(ScreenPtr screen, CARD8 num_fds, const int *fds,
+     if (modifier == 1274ULL)
+         modifier = DRM_FORMAT_MOD_LINEAR;
+ 
+-    if (xwl_glamor_is_kgsl_surfaceless(xwl_screen)) {
++    if (xwl_glamor_is_surfaceless(xwl_screen)) {
+        if (modifier != DRM_FORMAT_MOD_INVALID &&
+            modifier != DRM_FORMAT_MOD_LINEAR)
+           goto error;
+ 
+-       return xwl_glamor_kgsl_create_pixmap_from_fds(screen, num_fds, fds,
+-                                                     width, height, strides,
+-                                                     offsets, depth,
+-                                                     modifier);
++       return xwl_glamor_surfaceless_create_pixmap_from_fds(screen, num_fds, fds,
++                                                            width, height, strides,
++                                                            offsets, depth,
++                                                            modifier);
+     }
+ 
+     if (xwl_gbm->dmabuf_capable && modifier != DRM_FORMAT_MOD_INVALID) {
+@@ -1478,21 +1488,21 @@ glamor_egl_fds_from_pixmap(ScreenPtr screen, PixmapPtr pixmap, int *fds,
+     xwl_pixmap = xwl_pixmap_get(pixmap);
+ 
+     if (xwl_pixmap == NULL &&
+-        xwl_glamor_is_kgsl_surfaceless(xwl_screen) &&
+-        xwl_glamor_kgsl_ensure_pixmap_private(pixmap))
++        xwl_glamor_is_surfaceless(xwl_screen) &&
++        xwl_glamor_surfaceless_ensure_pixmap_private(pixmap))
+        xwl_pixmap = xwl_pixmap_get(pixmap);
+ 
+     if (xwl_pixmap == NULL)
+        return 0;
+ 
+-    if (xwl_glamor_is_kgsl_surfaceless(xwl_screen)) {
++    if (xwl_glamor_is_surfaceless(xwl_screen)) {
+        uint32_t format;
+        int num_planes;
+ 
+-       if (!init_buffer_params_kgsl_surfaceless(xwl_screen, pixmap,
+-                                                &format, modifier,
+-                                                &num_planes, fds,
+-                                                strides, offsets))
++       if (!init_buffer_params_surfaceless(xwl_screen, pixmap,
++                                           &format, modifier,
++                                           &num_planes, fds,
++                                           strides, offsets))
+           return 0;
+ 
+        return num_planes;
+@@ -1892,7 +1902,7 @@ xwl_dri3_get_modifiers(ScreenPtr screen, uint32_t format,
+ {
+     struct xwl_screen *xwl_screen = xwl_screen_get(screen);
+ 
+-    if (!xwl_glamor_is_kgsl_surfaceless(xwl_screen))
++    if (!xwl_glamor_is_surfaceless(xwl_screen))
+         return xwl_glamor_get_modifiers(screen, format, num_modifiers, modifiers);
+ 
+     *num_modifiers = 0;
+@@ -1911,7 +1921,7 @@ xwl_dri3_get_drawable_modifiers(DrawablePtr drawable, uint32_t format,
+ {
+     struct xwl_screen *xwl_screen = xwl_screen_get(drawable->pScreen);
+ 
+-    if (!xwl_glamor_is_kgsl_surfaceless(xwl_screen))
++    if (!xwl_glamor_is_surfaceless(xwl_screen))
+         return xwl_glamor_get_drawable_modifiers(drawable, format,
+                                                  num_modifiers, modifiers);
+ 
+@@ -2118,7 +2128,9 @@ xwl_glamor_gbm_has_egl_extension(void)
+     Bool has_gbm = epoxy_has_egl_extension(NULL, "EGL_MESA_platform_gbm") ||
+         epoxy_has_egl_extension(NULL, "EGL_KHR_platform_gbm");
+ 
+-    if (xwl_glamor_env_is_enabled("XWAYLAND_FORCE_KGSL_SURFACELESS") ||
++    if (xwl_glamor_env_is_enabled("XWAYLAND_FORCE_SURFACELESS") ||
++        xwl_glamor_env_is_enabled("XWAYLAND_SURFACELESS") ||
++        xwl_glamor_env_is_enabled("XWAYLAND_FORCE_KGSL_SURFACELESS") ||
+         xwl_glamor_env_is_enabled("XWAYLAND_KGSL_SURFACELESS")) {
+         return has_gbm ||
+             epoxy_has_egl_extension(NULL, "EGL_MESA_platform_surfaceless");
+@@ -2484,18 +2496,18 @@ xwl_glamor_validate_renderer(void)
+ }
+ 
+ static Bool
+-xwl_glamor_kgsl_surfaceless_init_egl(struct xwl_screen *xwl_screen)
++xwl_glamor_surfaceless_init_egl(struct xwl_screen *xwl_screen)
+ {
+     struct xwl_gbm_private *xwl_gbm = xwl_gbm_get(xwl_screen);
+     EGLint major, minor;
+     const char *egl_vendor;
+ 
+     if (!xwl_screen->dmabuf) {
+-        ErrorF("Xwayland glamor: KGSL surfaceless requires linux-dmabuf\n");
++        ErrorF("Xwayland glamor: surfaceless backend requires linux-dmabuf\n");
+         return FALSE;
+     }
+ 
+-    xwl_gbm->backend = XWL_GLAMOR_BACKEND_KGSL_SURFACELESS;
++    xwl_gbm->backend = XWL_GLAMOR_BACKEND_SURFACELESS;
+     xwl_screen->egl_display =
+         glamor_egl_get_display(EGL_PLATFORM_SURFACELESS_MESA,
+                                EGL_DEFAULT_DISPLAY);
+@@ -2522,7 +2534,7 @@ xwl_glamor_kgsl_surfaceless_init_egl(struct xwl_screen *xwl_screen)
+                                  "EXT_image_dma_buf_import") ||
+         !epoxy_has_egl_extension(xwl_screen->egl_display,
+                                  "MESA_image_dma_buf_export")) {
+-        ErrorF("Xwayland glamor: KGSL surfaceless dma-buf export extensions unavailable\n");
++        ErrorF("Xwayland glamor: surfaceless dma-buf export extensions unavailable\n");
+         goto error;
+     }
+ 
+@@ -2534,7 +2546,7 @@ xwl_glamor_kgsl_surfaceless_init_egl(struct xwl_screen *xwl_screen)
+         eglGetProcAddress("eglExportDMABUFImageMESA");
+     if (!xwl_gbm->export_dmabuf_image_query ||
+         !xwl_gbm->export_dmabuf_image) {
+-        ErrorF("Xwayland glamor: KGSL surfaceless dma-buf export entrypoints unavailable\n");
++        ErrorF("Xwayland glamor: surfaceless dma-buf export entrypoints unavailable\n");
+         goto error;
+     }
+ 
+@@ -2550,8 +2562,8 @@ xwl_glamor_kgsl_surfaceless_init_egl(struct xwl_screen *xwl_screen)
+     }
+ 
+     egl_vendor = eglQueryString(xwl_screen->egl_display, EGL_VENDOR);
+-    ErrorF("Xwayland glamor: using KGSL surfaceless EGL backend (%s)\n",
+-           egl_vendor ? egl_vendor : "unknown vendor");
++    ErrorF("Xwayland glamor: using surfaceless EGL backend (%s, device %s)\n",
++           egl_vendor ? egl_vendor : "unknown vendor", xwl_glamor_surfaceless_device());
+     return TRUE;
+ 
+ error:
+@@ -2566,13 +2578,15 @@ xwl_glamor_gbm_init_egl(struct xwl_screen *xwl_screen)
+     struct xwl_gbm_private *xwl_gbm = xwl_gbm_get(xwl_screen);
+     EGLint major, minor;
+     const char *gbm_backend_name, *egl_vendor;
+-    Bool allow_kgsl_fallback =
++    Bool allow_surfaceless_fallback =
++        xwl_glamor_env_is_enabled("XWAYLAND_SURFACELESS") ||
+         xwl_glamor_env_is_enabled("XWAYLAND_KGSL_SURFACELESS");
+ 
+     xwl_gbm->backend = XWL_GLAMOR_BACKEND_GBM;
+ 
+-    if (xwl_glamor_env_is_enabled("XWAYLAND_FORCE_KGSL_SURFACELESS"))
+-        return xwl_glamor_kgsl_surfaceless_init_egl(xwl_screen);
++    if (xwl_glamor_env_is_enabled("XWAYLAND_FORCE_SURFACELESS") ||
++        xwl_glamor_env_is_enabled("XWAYLAND_FORCE_KGSL_SURFACELESS"))
++        return xwl_glamor_surfaceless_init_egl(xwl_screen);
+ 
+     if (!xwl_gbm->drm && !xwl_glamor_gbm_init_main_dev(xwl_screen))
+         goto error;
+@@ -2642,10 +2656,10 @@ xwl_glamor_gbm_init_egl(struct xwl_screen *xwl_screen)
+ #endif /* DRI3 */
+     return TRUE;
+ error:
+-    if (allow_kgsl_fallback) {
+-        ErrorF("Xwayland glamor: GBM EGL setup failed, trying KGSL surfaceless\n");
++    if (allow_surfaceless_fallback) {
++        ErrorF("Xwayland glamor: GBM EGL setup failed, trying surfaceless\n");
+         xwl_glamor_gbm_reset_egl(xwl_screen);
+-        if (xwl_glamor_kgsl_surfaceless_init_egl(xwl_screen))
++        if (xwl_glamor_surfaceless_init_egl(xwl_screen))
+             return TRUE;
+     }
+ 
+@@ -2673,8 +2687,8 @@ xwl_glamor_gbm_init_screen(struct xwl_screen *xwl_screen)
+         goto error;
+     }
+ 
+-    if (xwl_gbm->backend == XWL_GLAMOR_BACKEND_KGSL_SURFACELESS) {
+-        ErrorF("Xwayland glamor: enabling DRI3 without syncobjs for KGSL surfaceless backend\n");
++    if (xwl_gbm->backend == XWL_GLAMOR_BACKEND_SURFACELESS) {
++        ErrorF("Xwayland glamor: enabling DRI3 without syncobjs for surfaceless backend\n");
+         goto skip_drm_auth;
+     }
+ #endif /* DRI3 */
+diff --git a/hw/xwayland/xwayland-glamor-gbm.h b/hw/xwayland/xwayland-glamor-gbm.h
+index e40ef49..0f7692b 100644
+--- a/hw/xwayland/xwayland-glamor-gbm.h
++++ b/hw/xwayland/xwayland-glamor-gbm.h
+@@ -41,9 +41,9 @@ Bool xwl_glamor_has_wl_drm(struct xwl_screen *xwl_screen);
+ Bool xwl_glamor_gbm_init_egl(struct xwl_screen *xwl_screen);
+ Bool xwl_glamor_gbm_init_screen(struct xwl_screen *xwl_screen);
+ drmDevice *xwl_gbm_get_main_device(struct xwl_screen *xwl_screen);
+-Bool xwl_glamor_is_kgsl_surfaceless(struct xwl_screen *xwl_screen);
+-void xwl_glamor_kgsl_refresh_wl_buffer(PixmapPtr pixmap);
+-Bool xwl_glamor_kgsl_refresh_dri3_pixmap(PixmapPtr pixmap);
++Bool xwl_glamor_is_surfaceless(struct xwl_screen *xwl_screen);
++void xwl_glamor_surfaceless_refresh_wl_buffer(PixmapPtr pixmap);
++Bool xwl_glamor_surfaceless_refresh_dri3_pixmap(PixmapPtr pixmap);
+ 
+ /* Explicit buffer synchronization points */
+ Bool xwl_glamor_gbm_set_syncpts(struct xwl_window *xwl_window, PixmapPtr pixmap);
+diff --git a/hw/xwayland/xwayland-present.c b/hw/xwayland/xwayland-present.c
+index 34036da..b362346 100644
+--- a/hw/xwayland/xwayland-present.c
++++ b/hw/xwayland/xwayland-present.c
+@@ -690,13 +690,13 @@ xwl_present_flush(WindowPtr window)
+ #ifdef XWL_HAS_GLAMOR
+     ScreenPtr screen = window->drawable.pScreen;
+     struct xwl_screen *xwl_screen = xwl_screen_get(screen);
+-    static unsigned int kgsl_flush_count;
++    static unsigned int surfaceless_flush_count;
+ 
+     if (xwl_screen->glamor)
+         glamor_block_handler(screen);
+-    if (xwl_glamor_is_kgsl_surfaceless(xwl_screen)) {
+-        kgsl_flush_count++;
+-        if ((kgsl_flush_count % 256) == 0)
++    if (xwl_glamor_is_surfaceless(xwl_screen)) {
++        surfaceless_flush_count++;
++        if ((surfaceless_flush_count % 256) == 0)
+             xwl_screen_post_damage(xwl_screen);
+     }
+ #endif
+@@ -774,7 +774,7 @@ xwl_present_check_flip(RRCrtcPtr crtc,
+         return FALSE;
+ 
+ #ifdef XWL_HAS_GLAMOR
+-    if (xwl_glamor_is_kgsl_surfaceless(xwl_window->xwl_screen))
++    if (xwl_glamor_is_surfaceless(xwl_window->xwl_screen))
+         return FALSE;
+ #endif /* XWL_HAS_GLAMOR */
+ 
+@@ -1177,9 +1177,9 @@ retry:
+             xwl_present_flips_stop(window);
+ 
+ #ifdef XWL_HAS_GLAMOR
+-        if (xwl_glamor_is_kgsl_surfaceless(xwl_screen) &&
+-            !xwl_glamor_kgsl_refresh_dri3_pixmap(vblank->pixmap)) {
+-            ErrorF("Xwayland glamor: failed to refresh KGSL source pixmap before copy\n");
++        if (xwl_glamor_is_surfaceless(xwl_screen) &&
++            !xwl_glamor_surfaceless_refresh_dri3_pixmap(vblank->pixmap)) {
++            ErrorF("Xwayland glamor: failed to refresh surfaceless source pixmap before copy\n");
+         }
+ #endif
+ 
+diff --git a/hw/xwayland/xwayland-screen.c b/hw/xwayland/xwayland-screen.c
+index 2516f2d..6839711 100644
+--- a/hw/xwayland/xwayland-screen.c
++++ b/hw/xwayland/xwayland-screen.c
+@@ -436,7 +436,7 @@ xwl_screen_post_damage(struct xwl_screen *xwl_screen)
+     struct xwl_window *xwl_window, *next_xwl_window;
+     struct xorg_list commit_window_list;
+ #ifdef XWL_HAS_GLAMOR
+-    Bool kgsl = xwl_glamor_is_kgsl_surfaceless(xwl_screen);
++    Bool surfaceless = xwl_glamor_is_surfaceless(xwl_screen);
+ #endif
+ 
+     xorg_list_init(&commit_window_list);
+@@ -447,7 +447,7 @@ xwl_screen_post_damage(struct xwl_screen *xwl_screen)
+          * don't attach a new buffer. */
+         if (xwl_window->frame_callback) {
+ #ifdef XWL_HAS_GLAMOR
+-            if (kgsl) {
++            if (surfaceless) {
+                 xwl_window->blocked_frame_callback_count++;
+                 if (xwl_window->blocked_frame_callback_count < 64)
+                     continue;
+diff --git a/hw/xwayland/xwayland-window.c b/hw/xwayland/xwayland-window.c
+index b5ff3c5..be72a71 100644
+--- a/hw/xwayland/xwayland-window.c
++++ b/hw/xwayland/xwayland-window.c
+@@ -1982,9 +1982,9 @@ xwl_window_attach_buffer(struct xwl_window *xwl_window)
+     pixmap = xwl_window_swap_pixmap(xwl_window, TRUE);
+ #ifdef XWL_HAS_GLAMOR
+     if (xwl_screen->glamor &&
+-        xwl_glamor_is_kgsl_surfaceless(xwl_screen)) {
++        xwl_glamor_is_surfaceless(xwl_screen)) {
+         if (xwl_window->force_refresh_wl_buffer) {
+-            xwl_glamor_kgsl_refresh_wl_buffer(pixmap);
++            xwl_glamor_surfaceless_refresh_wl_buffer(pixmap);
+             xwl_window->force_refresh_wl_buffer = FALSE;
+         }
+     }

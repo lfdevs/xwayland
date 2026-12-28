@@ -5,3 +5,4 @@
 0005-present-disarm-wait-fence-before-re-execution.patch
 0006-miext-sync-restart-trigger-scan-after-callback.patch
 0007-xwayland-present-do-not-rewait-after-copy.patch
+0008-xwayland-generalize-surfaceless-glamor.patch
